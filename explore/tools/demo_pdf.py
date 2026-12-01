@@ -62,7 +62,7 @@ def read_bom_cells(grid, lines, height, marks, ocr):
 
     cells = {}
     for (row, col), ims in images.items():
-        texts = [read_line_text(im.strokes, height, ocr).strip() for im in ims]
+        texts = [read_line_text(im.strokes, height, ocr).text.strip() for im in ims]
         ms = sorted(by_cell.get((row, col), []), key=lambda m: m.line)
         statuses = {m.status for m in ms}
         if any(m.status == STRUCK for m in ms) and len(ms) == len(texts):
@@ -87,7 +87,7 @@ def read_parent(area, row, lines, ocr) -> tuple[str, str, list[str]]:
         alive, dead = [], []
         for t in split_text_lines(by_cell.get((row, col), []), height):
             strike = [s for s in t if _is_long_strike(s, t)]
-            text = read_line_text([s for s in t if s not in strike], height, ocr).strip().upper()
+            text = read_line_text([s for s in t if s not in strike], height, ocr).text.strip().upper()
             (dead if strike else alive).append(text)
         return alive, dead
 

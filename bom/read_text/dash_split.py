@@ -8,11 +8,14 @@
 붙은 '-'(ASSY-RH, 간격 0.2)는 자르지 않음: OCR이 잘 읽음
 """
 
+from dataclasses import dataclass
+
 from bom.read_text.cell_image import render_strokes
 from bom.pdf_lines.extract_lines import Line
 from bom.pdf_lines.geometry import is_horizontal, length
 from bom.dictionary.glyphs import DASH_LEN, split_by_gap
 from bom.read_text.ocr import Ocr
+from bom.read_text.zero_o import fix_zero_o
 
 SPACE_GAP = 0.4   # 글자 덩어리 사이 간격이 글자 높이 × 이 값보다 크면 띄어쓰기 (글자 사이 0.2, 띄어쓰기 1.0~1.2, 머리글 0.69)
 
@@ -54,9 +57,26 @@ def split_at_loose_dashes(strokes: list[Line], height: float) -> list[list[Line]
     return result
 
 
-def read_line_text(strokes: list[Line], height: float, ocr: Ocr) -> str:
-    """한 줄의 선분 → 글자. 조각은 OCR, 떨어진 '-'는 선분에서"""
-    text = ""
+@dataclass
+class LineRead:
+    """한 줄 읽기 결과. Java의 record LineRead(String text, int ocrZeroO, ...)와 같음"""
+    text: str
+    ocr_zero_o: int      # OCR 글자 속 0/O 개수 (조각 합계)
+    shape_zero_o: int    # 선분에서 찾은 팔각형 개수 (조각 합계)
+    needs_review: bool   # 조각 중 하나라도 두 개수가 달랐음 → 0/O를 못 고침
+
+
+def read_line_text(strokes: list[Line], height: float, ocr: Ocr) -> LineRead:
+    """한 줄의 선분 → 글자. 조각은 OCR 후 0/O를 선분으로 고치고, 떨어진 '-'는 선분에서"""
+    text, ocr_count, shape_count, needs_review = "", 0, 0, False
     for part in split_at_loose_dashes(strokes, height):
-        text += part if isinstance(part, str) else ocr.read_line(render_strokes(part, height))[0].strip()
-    return text
+        if isinstance(part, str):          # 우리가 넣는 '-' (띄어쓰기 포함)
+            text += part
+            continue
+        raw = ocr.read_line(render_strokes(part, height))[0].strip()
+        fixed, n_ocr, n_shape = fix_zero_o(raw, part, height)
+        text += fixed
+        ocr_count += n_ocr
+        shape_count += n_shape
+        needs_review = needs_review or n_ocr != n_shape   # 조각 단위로 판정 (합계로는 못 앎)
+    return LineRead(text, ocr_count, shape_count, needs_review)

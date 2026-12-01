@@ -133,6 +133,7 @@ def main() -> None:
     dist = defaultdict(lambda: [0, 0])   # 열 이름 → [편집 거리 합, 정답 글자 수 합]
     confusion = defaultdict(Counter)     # 열 이름 → {(정답 글자, 읽은 글자): 횟수}
     wrong = defaultdict(list)
+    review = defaultdict(lambda: [0, 0])  # 열 이름 → [검수 표시 칸, 그중 틀린 칸] (0/O 개수 불일치)
     skipped = drawings = cells_read = 0
     for pdf in sorted(SAMPLE_DIR.glob("case_*.pdf"))[lo:hi]:
         lines = extract_lines(str(pdf))
@@ -172,10 +173,13 @@ def main() -> None:
                     skipped += 1
                     continue
                 imgs = images.get((r, col), [])
+                needs_review = False
                 if mode == "cell":
                     got = join_ocr(ocr.read_cell(imgs[0].image)) if imgs else ""
                 else:
-                    got = join_lines([read_line_text(im.strokes, height, ocr) for im in imgs])
+                    reads = [read_line_text(im.strokes, height, ocr) for im in imgs]
+                    got = join_lines([rd.text for rd in reads])
+                    needs_review = any(rd.needs_review for rd in reads)   # 칸 안 줄 중 하나라도
                 if name == "품번":
                     got = fix_part_no(got)
                 cells_read += bool(imgs)
@@ -187,6 +191,9 @@ def main() -> None:
                 dist[name][0] += len(ops)        # 수정 개수 = 편집 거리
                 dist[name][1] += len(want)
                 confusion[name].update(ops)
+                if needs_review:
+                    review[name][0] += 1
+                    review[name][1] += got != want
                 if ms and name in ("I/NO", "수량"):
                     st[4] += 1
                     st[3] += "".join(m.text for m in ms) == want
@@ -211,6 +218,8 @@ def main() -> None:
                 f"{dict_part}, CER {d_sum / max(chars, 1):.3%} ({d_sum}/{chars})")
         summary.append(line)
         print(line)
+        rv, rv_wrong = review[name]
+        print(f"    검수 표시 {rv}칸, 그중 틀림 {rv_wrong}칸")
         for case, r, got, want, d in wrong[name]:
             print(f"    {case} 행{r}: 나옴 {got!r} / 정답 {want!r}  거리 {d}")
         top = confusion[name].most_common(10)    # 많은 순 10개
