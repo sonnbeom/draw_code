@@ -29,7 +29,7 @@ from bom.read_text.dash_split import read_line_text
 from bom.read_text.ocr import Ocr
 from bom.strikes.revisions import find_revisions, rev_text
 from bom.strikes.rules import OK, STRUCK, _is_long_strike, mark_cells
-from explore.measure_ocr.compare_readers import fix_part_no, join_lines
+from explore.measure_ocr.compare_readers import join_lines
 
 TEST_DIR = Path(r"C:\draw_code_test_data\draw")
 INO_COL, PART_NO_COL, NAME_COL = 0, 1, 2
@@ -93,7 +93,7 @@ def read_parent(area, row, lines, ocr) -> tuple[str, str, list[str]]:
 
     alive, dead = read(part_col)
     name = " ".join(read(name_col)[0]) if name_col is not None else ""
-    return fix_part_no(" ".join(alive)), name, [fix_part_no(d) for d in dead]
+    return " ".join(alive), name, dead     # 0/O는 read_line_text가 선분으로 판정 (형식 규칙 fix_part_no 안 씀)
 
 
 def main() -> None:
@@ -128,7 +128,7 @@ def main() -> None:
             row = [str(r)]
             for c in cols:
                 text, _, st = cells.get((r, c), ("", "", set()))
-                text = fix_part_no(text) if c == PART_NO_COL and r > 0 else text
+                text = text.upper() if c == PART_NO_COL and r > 0 else text
                 flags = st - {OK}
                 row.append(f"{text} [{'/'.join(sorted(flags))}]" if flags else text)
             table.append(row)
@@ -147,7 +147,7 @@ def main() -> None:
             qty = cells.get((r, link.col), ("", "", set()))[1].strip()
             if qty in ("", "-"):
                 continue
-            child_no = fix_part_no(cells.get((r, PART_NO_COL), ("", "", set()))[1])
+            child_no = cells.get((r, PART_NO_COL), ("", "", set()))[1].upper()
             child_name = cells.get((r, NAME_COL), ("", "", set()))[1]
             if not child_no:
                 continue                       # 품번이 취소된 행

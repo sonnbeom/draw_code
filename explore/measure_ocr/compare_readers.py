@@ -180,8 +180,8 @@ def main() -> None:
                     reads = [read_line_text(im.strokes, height, ocr) for im in imgs]
                     got = join_lines([rd.text for rd in reads])
                     needs_review = any(rd.needs_review for rd in reads)   # 칸 안 줄 중 하나라도
-                if name == "품번":
-                    got = fix_part_no(got)
+                if name == "품번" and mode == "cell":
+                    got = fix_part_no(got)   # 칸 모드만: 줄 모드는 read_line_text가 선분으로 0/O를 판정함
                 cells_read += bool(imgs)
                 st = stats[name]
                 st[0] += 1
