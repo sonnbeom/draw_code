@@ -7,3 +7,9 @@ dependencies = [
     "pymupdf>=2.1",
     "rapidocr-onnxruntime>=1.4.4",
 ]
+
+[dependency-groups]
+dev = [
+    "onnx>=1.23.2",
+    "scikit-learn>=1.9.1",
+]
