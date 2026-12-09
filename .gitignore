@@ -4,3 +4,5 @@ models/
 explore/out/
 __pycache__/
 .venv/
+# 학습용 환경 (PaddlePaddle·PaddleOCR, docs/학습/38)
+train/
