@@ -1,8 +1,10 @@
-"""시연: 테스트 도면 하나 → 상위 품번마다 하위 부품 목록 (품번 · 품명 · Rev · 수량)을 터미널에 출력 (학습 전, 임시 조립).
+"""시연: 도면 하나 → 상위 품번마다 하위 부품 목록 (품번 · 품명 · Rev · 수량)을 터미널에 출력 (학습 전, 임시 조립).
+정답지가 있는 도면(테스트 6개, 샘플)은 행마다 정답과 같은지 ✓/✗, 틀리면 정답을 아래에, 끝에 칸 정답률 요약.
 
 실행 (C:\\draw_code 에서):
   uv run python -m explore.tools.demo_pdf 22000           # 도면 번호 (파일 이름 앞 5자리)
   uv run python -m explore.tools.demo_pdf 22000 --table   # 표 칸 그대로 (확인용)
+  uv run python -m explore.tools.demo_pdf case_0702       # 샘플 (C:\\sample_data)
   uv run python -m explore.tools.demo_pdf "<pdf 경로>"     # 다른 PDF
 
 임시 조립 규칙 (6단계에서 정식으로 정함):
@@ -13,147 +15,89 @@
 """
 import sys
 import time
-import unicodedata
-from collections import defaultdict
-from pathlib import Path
 
-from bom.cells.parent_cells import find_parent_areas, strokes_by_parent_cell
-from bom.cells.split_cells import split_cells
-from bom.dictionary.glyphs import load_glyph_dict, split_text_lines, strokes_by_cell, text_height
-from bom.find_table.select_bom import select_bom
-from bom.find_table.table_candidates import find_table_candidates
-from bom.links.connect import link_parents
-from bom.pdf_lines.extract_lines import extract_lines
-from bom.read_text.cell_image import line_images
-from bom.read_text.dash_split import read_line_text
+from bom.dictionary.glyphs import load_glyph_dict
 from bom.read_text.ocr import Ocr
-from bom.strikes.revisions import find_revisions, rev_text
-from bom.strikes.rules import OK, STRUCK, _is_long_strike, mark_cells
-from explore.measure_ocr.compare_readers import join_lines
+from bom.strikes.revisions import rev_text
+from bom.strikes.rules import OK
+from explore.tools.demo_common import (PART_NO_COL, NAME_COL, compare, find_pdf, label, load_truth, pad, pct,
+                                       print_wrong, run_pipeline, same_loose, to_bom, width)
 
-TEST_DIR = Path(r"C:\draw_code_test_data\draw")
-INO_COL, PART_NO_COL, NAME_COL = 0, 1, 2
-
-
-def width(text: str) -> int:
-    """터미널 표시 폭: 한글 같은 넓은 글자는 2칸"""
-    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+OK_MARK, NG_MARK = "✓", "✗"
 
 
-def pad(text: str, w: int) -> str:
-    return text + " " * (w - width(text))
+def print_table_cells(run) -> None:
+    """--table: 표 칸 그대로 (취소·검수 상태는 [ ] 안에)"""
+    cols = sorted({c.col for c in run.grid.cells})
+    table = []
+    for r in range(run.n_rows):
+        row = [str(r)]
+        for c in cols:
+            text, _, st = run.cells.get((r, c), ("", "", set()))
+            text = text.upper() if c == PART_NO_COL and r > 0 else text
+            flags = st - {OK}
+            row.append(f"{text} [{'/'.join(sorted(flags))}]" if flags else text)
+        table.append(row)
+    widths = [max(width(row[i]) for row in table) for i in range(len(table[0]))]
+    for row in table:
+        print(" | ".join(pad(t, w) for t, w in zip(row, widths)))
 
 
-def find_pdf(arg: str) -> Path:
-    """도면 번호("22000")면 테스트 폴더에서 찾고, 아니면 경로로 봄"""
-    found = sorted(TEST_DIR.glob(f"{arg}*.pdf"))
-    return found[0] if found else Path(arg)
+def children_of(run, j: int) -> list[tuple]:
+    """상위 j의 하위: (표 행, 품번, 품명, Rev, 수량). 취소된 줄은 빼고 남은 값만"""
+    col = run.links[j].col
+    result = []
+    for r in range(1, run.n_rows):
+        qty = run.cells.get((r, col), ("", "", set()))[1].strip()
+        if qty in ("", "-"):
+            continue
+        part_no = run.cells.get((r, PART_NO_COL), ("", "", set()))[1].upper()
+        if not part_no:
+            continue                       # 품번이 취소된 행
+        name = run.cells.get((r, NAME_COL), ("", "", set()))[1]
+        result.append((r, part_no, name, rev_text(run.revs.get((None, r), [])), qty))
+    return result
 
 
-def read_bom_cells(grid, lines, height, marks, ocr):
-    """표 칸마다 (전체 글자, 취소 안 된 줄 글자, 상태들). 취소된 줄은 '남은 글자'에서 뺌"""
-    by_cell = defaultdict(list)
-    for m in marks:
-        by_cell[(m.row, m.col)].append(m)
-    strikes = [s for m in marks for s in m.strikes]
-    images = defaultdict(list)
-    for im in line_images(grid, lines, height, strikes):
-        images[(im.row, im.col)].append(im)
-
-    cells = {}
-    for (row, col), ims in images.items():
-        texts = [read_line_text(im.strokes, height, ocr).text.strip() for im in ims]
-        ms = sorted(by_cell.get((row, col), []), key=lambda m: m.line)
-        statuses = {m.status for m in ms}
-        if any(m.status == STRUCK for m in ms) and len(ms) == len(texts):
-            alive = [t for t, m in zip(texts, ms) if m.status != STRUCK]    # 줄 수가 같을 때만 줄별로 뺌
-        elif any(m.status == STRUCK for m in ms):
-            alive = []                                                       # 줄 수가 달라 어느 줄인지 모름 → 취소로 봄
-        else:
-            alive = texts
-        cells[(row, col)] = (join_lines(texts), join_lines(alive), statuses)
-    return cells
+def is_child(row: dict, j: int) -> bool:
+    """정답지에서 이 행이 상위 j의 하위인가 (수량 있음, 줄 삭제 아님, 그 수량이 취소 아님)"""
+    qty = row["qty"][j] if j < len(row["qty"]) else ""
+    return qty not in ("", "-") and not row["deleted"] and j not in row["struck"]
 
 
-def read_parent(area, row, lines, ocr) -> tuple[str, str, list[str]]:
-    """상위 행 하나 → (지금 품번, 품명, 취소된 옛 품번들)"""
-    by_cell = strokes_by_parent_cell(area, lines)
-    height = text_height(by_cell)
-    n_cols = len(area.col_xs) - 1
-    part_col = 1 if n_cols >= 3 else 0          # 상위 표(88500)는 I/NO | PART NO | PART NAME | NOTE, 박스는 1열
-    name_col = 2 if n_cols >= 3 else None
-
-    def read(col):
-        alive, dead = [], []
-        for t in split_text_lines(by_cell.get((row, col), []), height):
-            strike = [s for s in t if _is_long_strike(s, t)]
-            text = read_line_text([s for s in t if s not in strike], height, ocr).text.strip().upper()
-            (dead if strike else alive).append(text)
-        return alive, dead
-
-    alive, dead = read(part_col)
-    name = " ".join(read(name_col)[0]) if name_col is not None else ""
-    return " ".join(alive), name, dead     # 0/O는 read_line_text가 선분으로 판정 (형식 규칙 fix_part_no 안 씀)
+def diff_text(got: dict, want: dict) -> str:
+    """틀린 칸만: 항목 '정답'"""
+    names = {"part_no": "품번", "name": "품명", "rev": "△", "qty": "수량"}
+    return ", ".join(f"{names[k]} '{want[k] or '(빈칸)'}'" for k in names if got[k] != want[k])
 
 
 def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args:
-        print("사용법: uv run python -m explore.tools.demo_pdf 22000   (도면 번호 또는 PDF 경로)")
+        print("사용법: uv run python -m explore.tools.demo_pdf 22000   (도면 번호, case_0702, 또는 PDF 경로)")
         sys.exit(1)
     pdf = find_pdf(args[0])
     start = time.perf_counter()
-    lines = extract_lines(str(pdf))
-    match = select_bom(find_table_candidates(lines))
-    if match is None:
+    ocr = Ocr("en")
+    run = run_pipeline(pdf, load_glyph_dict(), ocr)
+    if run is None:
         print(f"✗ {pdf.name}: BOM 표를 못 찾음")
         return
-    grid = split_cells(match, lines)
-    height = text_height(strokes_by_cell(grid, lines))
-    glyphs = load_glyph_dict()
-    links = sorted((ln for ln in link_parents(match, grid) if ln.col is not None), key=lambda ln: ln.col)
-    marks = mark_cells(grid, lines, glyphs, {INO_COL} | {ln.col for ln in links})
-    areas = {a.box_side: a for a in find_parent_areas(match)}
-    revs = defaultdict(list)
-    for m in find_revisions(grid, list(areas.values()), lines, glyphs, height):
-        revs[(m.box_side, m.row)].append(m)
-    ocr = Ocr("en")
-    cells = read_bom_cells(grid, lines, height, marks, ocr)
-    n_rows = len(grid.row_ys) - 1
-
-    if "--table" in sys.argv:              # 표 칸 그대로
-        cols = sorted({c.col for c in grid.cells})
-        table = []
-        for r in range(n_rows):
-            row = [str(r)]
-            for c in cols:
-                text, _, st = cells.get((r, c), ("", "", set()))
-                text = text.upper() if c == PART_NO_COL and r > 0 else text
-                flags = st - {OK}
-                row.append(f"{text} [{'/'.join(sorted(flags))}]" if flags else text)
-            table.append(row)
-        widths = [max(width(row[i]) for row in table) for i in range(len(table[0]))]
-        for row in table:
-            print(" | ".join(pad(t, w) for t, w in zip(row, widths)))
+    if "--table" in sys.argv:
+        print_table_cells(run)
         return
 
-    print(f"── {pdf.name[:5]}: 상위 {len(links)}개, 표 {n_rows - 1}행 ({time.perf_counter() - start:.1f}초, 학습 전 OCR · 임시 조립)")
-    for link in links:
-        area = areas[link.connector.box_side]
-        part_no, name, dead = read_parent(area, link.box_row, lines, ocr)
-        rev = rev_text(revs.get((area.box_side, link.box_row), []))
-        children = []
-        for r in range(1, n_rows):
-            qty = cells.get((r, link.col), ("", "", set()))[1].strip()
-            if qty in ("", "-"):
-                continue
-            child_no = cells.get((r, PART_NO_COL), ("", "", set()))[1].upper()
-            child_name = cells.get((r, NAME_COL), ("", "", set()))[1]
-            if not child_no:
-                continue                       # 품번이 취소된 행
-            children.append((child_no, child_name, rev_text(revs.get((None, r), [])) or "-", qty))
+    truth = load_truth(pdf)
+    got_bom = to_bom(run)
+    want, parent_rev, truth_name = truth if truth else (None, None, "")
+    print(f"── {label(pdf)}: 상위 {len(run.links)}개, 표 {run.n_rows - 1}행 "
+          f"({time.perf_counter() - start:.1f}초, 학습 전 OCR · 임시 조립)")
+    print(f"   정답지: {truth_name} → 행마다 {OK_MARK} 정답과 같음 / {NG_MARK} 다름 (행 아래 └에 정답)" if truth
+          else "   정답지 없음 (정답 비교 안 함)")
 
-        print()
+    for j, link in enumerate(run.links):
+        part_no, name, dead = run.parents[j]
+        rev = got_bom.parents[j]["rev"]
         if part_no:
             head = f"▼ {part_no}"
         elif dead:
@@ -163,15 +107,71 @@ def main() -> None:
         head += f"  {name}" if name else ""
         head += f"  △{rev}" if rev else ""
         head += f"  (교체 전: {', '.join(dead)})" if part_no and dead else ""
+        if want:
+            w = want.parents[j] if j < len(want.parents) else {"part_no": "(없음)", "rev": ""}
+            w_rev = w["rev"] if parent_rev is None else parent_rev.get(link.box_row, "")
+            ok = got_bom.parents[j]["part_no"] == w["part_no"] and rev == w_rev
+            head += f"  {OK_MARK}" if ok else f"  {NG_MARK} 정답: {w['part_no']}" + (f" △{w_rev}" if w_rev else "")
+        print()
         print(head)
-        rows = [("품번", "품명", "△", "수량")] + children
-        widths = [max(width(row[i]) for row in rows) for i in range(4)]
-        for i, row in enumerate(rows):
-            print("    " + "  ".join(pad(t, w) for t, w in zip(row, widths)))
-            if i == 0:
+
+        rows = [["품번", "품명", "△", "수량"] + (["정답"] if want else [])]
+        notes = {}                                   # 출력 줄 번호 → 정답 설명
+        shown = set()
+        for r, c_no, c_name, c_rev, qty in children_of(run, j):
+            shown.add(r)
+            line = [c_no, c_name, c_rev or "-", qty]
+            if want:
+                w = want.rows[r - 1] if r - 1 < len(want.rows) else None
+                if w is None or not is_child(w, j):
+                    line.append(NG_MARK)
+                    notes[len(rows)] = "정답지에는 이 상위의 하위가 아님"
+                else:
+                    got = {"part_no": c_no, "name": c_name, "rev": c_rev, "qty": qty}
+                    wv = {"part_no": w["part_no"], "name": w["name"], "rev": w["rev"], "qty": w["qty"][j]}
+                    if got == wv:
+                        line.append(OK_MARK)
+                    else:
+                        loose = all(same_loose(got[k], wv[k]) for k in got)
+                        line.append(NG_MARK + (" (띄어쓰기만 다름)" if loose else ""))
+                        notes[len(rows)] = "정답: " + diff_text(got, wv)
+            rows.append(line)
+        if want:                                     # 정답지에는 하위인데 출력에 없는 행
+            for i, w in enumerate(want.rows):
+                if is_child(w, j) and i + 1 not in shown:
+                    notes[len(rows)] = f"빠짐: 정답지 표 {i + 1}행"
+                    rows.append([w["part_no"], w["name"], w["rev"] or "-", w["qty"][j], NG_MARK])
+
+        widths = [max(width(row[i]) for row in rows) for i in range(len(rows[0]))]
+        for k, row in enumerate(rows):
+            print("    " + "  ".join(pad(t, w) for t, w in zip(row, widths)).rstrip())
+            if k == 0:
                 print("    " + "  ".join("-" * w for w in widths))
-        if not children:
+            if k in notes:
+                print("    " + " " * (width("  ".join(pad(t, w) for t, w in zip(row[:1], widths)))) + f"  └ {notes[k]}")
+        if len(rows) == 1:
             print("    (하위 없음)")
+
+    if want:                                         # 표 전체 칸 단위 요약 (출력 목록에 안 나오는 칸 포함)
+        s = compare(label(pdf), got_bom, want, parent_rev)
+        n, exact, loose = s.cells()
+        n_par, n_row = len(want.parents), len(want.rows)
+        print()
+        print("■ 정답지와 비교 (위 목록 + 목록에서 빠진 삭제 행까지, 표 전체)")
+        summary = [
+            ("비교한 칸", f"{n}칸 = 상위 {n_par}개 × 2칸(품번·리비전)"
+                         f" + 표 {n_row}행 × {5 + n_par}칸(I/NO·품번·품명·삭제 여부·리비전·수량 {n_par}칸)"),
+            ("맞은 칸 (정답률)", f"{exact}/{n} ({pct(exact, n)})"),
+            ("틀린 칸", f"{n - exact}개"),
+            ("  └ 띄어쓰기만 틀린 칸", f"{loose - exact}개"),
+            ("  └ 글자가 틀린 칸", f"{n - loose}개"),
+            ("모든 칸이 맞은 행 (부품 단위)", f"{s.rows_ok}/{s.rows}"),
+        ]
+        label_w = max(width(k) for k, _ in summary)
+        for k, v in summary:
+            print(f"  {pad(k, label_w)} : {v}")      # 한글 폭에 맞춰 ':' 줄 맞춤
+        if s.wrong:
+            print_wrong(s.wrong, with_drawing=False)
 
 
 if __name__ == "__main__":
