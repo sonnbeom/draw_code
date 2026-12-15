@@ -1,7 +1,7 @@
 """도면 BOM 추출 결과를 xlsx로 저장한다. 칸마다 신뢰도 점수 포함 (2026-12-15).
 
 상위마다 시트 하나 (정합성 양식, reference-image/quantity-check-csv.png와 같은 배치. 시트 이름 = 상위 품번):
-  Level 0~11 | 이미지 | 품번 | 수량(도면) | 신뢰도 | 수량(PDM) | 일치
+  Level 0~11 | 이미지 | 품번 | 수량(도면) | 수량(PDM) | 일치 | 신뢰도
   - Level 0 = 상위, Level 1 = 그 상위에 수량이 있는 하위 부품 ('-'인 행·삭제된 행은 뺌)
   - 수량이 규칙에 어긋나면(빈칸·형식) 수량 칸 빨강, 신뢰도 90점 이하면 신뢰도 칸 노랑
   - 수량(PDM)·일치는 PDM 데이터가 들어오면 채움 (지금은 빈칸). 일치가 False면 빨강
@@ -29,6 +29,9 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XlImage
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+from openpyxl.drawing.xdr import XDRPositiveSize2D
+from openpyxl.utils.units import pixels_to_EMU
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -51,7 +54,8 @@ DOT = Side(style="dotted")
 THIN = Side(style="thin")
 THICK = Side(style="medium")
 LEVELS = 12                                              # Level 0~11 (B~M열)
-C_IMG, C_PART, C_QTY, C_SCORE, C_PDM, C_OK = 14, 15, 16, 17, 18, 19   # N~S열
+C_IMG, C_PART, C_QTY, C_PDM, C_OK, C_SCORE = 14, 15, 16, 17, 18, 19   # N~S열 (비교 열 셋을 붙이고 신뢰도는 맨 오른쪽)
+C_LAST = C_SCORE
 
 
 def _score(sig: dict) -> int:
@@ -93,19 +97,22 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set, pd
 
     # 2~4행: 로고 + 제목 + 상위 품번
     ws.merge_cells(start_row=2, start_column=2, end_row=4, end_column=C_IMG)
-    ws.merge_cells(start_row=2, start_column=C_PART, end_row=3, end_column=C_OK)
+    ws.merge_cells(start_row=2, start_column=C_PART, end_row=3, end_column=C_LAST)
     ws.cell(2, C_PART, f"{part_no} 정합성").font = Font(size=18)
     ws.cell(2, C_PART).alignment = center
     ws.cell(4, C_PART, part_no).alignment = center
     if pdm_demo:
-        ws.merge_cells(start_row=4, start_column=C_QTY, end_row=4, end_column=C_OK)
+        ws.merge_cells(start_row=4, start_column=C_QTY, end_row=4, end_column=C_LAST)
         ws.cell(4, C_QTY, "※ 수량(PDM)은 시연용 임의 값").font = Font(size=9, color="C00000")
         ws.cell(4, C_QTY).alignment = center
     ws.row_dimensions[2].height = ws.row_dimensions[3].height = 24
     if LOGO.exists():
         logo = XlImage(str(LOGO))
         logo.height, logo.width = 50, int(logo.width * 50 / logo.height)
-        ws.add_image(logo, "C2")
+        # 칸 위 끝에 붙이면 그림이 위쪽 굵은 테두리를 가림 → 칸 안쪽으로 조금 띄움 (EMU = px × 9525)
+        logo.anchor = OneCellAnchor(_from=AnchorMarker(col=2, colOff=4 * 9525, row=1, rowOff=10 * 9525),
+                                    ext=XDRPositiveSize2D(pixels_to_EMU(logo.width), pixels_to_EMU(logo.height)))
+        ws.add_image(logo)
 
     # 5~6행: 머리
     ws.merge_cells(start_row=5, start_column=2, end_row=5, end_column=1 + LEVELS)
@@ -117,7 +124,7 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set, pd
         ws.merge_cells(start_row=5, start_column=c, end_row=6, end_column=c)
         ws.cell(5, c, t)
     for r in (5, 6):
-        for c in range(2, C_OK + 1):
+        for c in range(2, C_LAST + 1):
             cell = ws.cell(r, c)
             cell.font, cell.alignment, cell.fill = Font(bold=True, size=9), center, GREY_FILL
             cell.border = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
@@ -149,18 +156,18 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set, pd
             ws.cell(y, C_QTY).fill = RED_FILL
         if score <= CHECK:
             ws.cell(y, C_SCORE).fill = LOW_FILL
-        for c in range(2, C_OK + 1):
+        for c in range(2, C_LAST + 1):
             cell = ws.cell(y, c)
             cell.alignment = center
-            cell.border = Border(left=THICK if c == 2 else DOT, right=THICK if c == C_OK else DOT,
+            cell.border = Border(left=THICK if c == 2 else DOT, right=THICK if c == C_LAST else DOT,
                                  top=DOT, bottom=THICK if i == len(rows) - 1 else DOT)
     # 바깥 굵은 테두리: 병합 칸은 안의 칸마다 테두리를 줘야 끊기지 않음 (2행 ~ 마지막 행)
     last = 6 + len(rows)
     for y in range(2, last + 1):
-        for c in range(2, C_OK + 1):
+        for c in range(2, C_LAST + 1):
             cell = ws.cell(y, c)
             b = cell.border
-            cell.border = Border(left=THICK if c == 2 else b.left, right=THICK if c == C_OK else b.right,
+            cell.border = Border(left=THICK if c == 2 else b.left, right=THICK if c == C_LAST else b.right,
                                  top=THICK if y == 2 else (THIN if y == 5 else b.top),
                                  bottom=THICK if y == last else (THIN if y == 4 else b.bottom))
 
