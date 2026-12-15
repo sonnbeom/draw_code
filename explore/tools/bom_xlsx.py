@@ -130,9 +130,15 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set) ->
             cell.alignment = center
             cell.border = Border(left=THICK if c == 2 else DOT, right=THICK if c == C_OK else DOT,
                                  top=DOT, bottom=THICK if i == len(rows) - 1 else DOT)
-    for c in range(2, C_OK + 1):                         # 위쪽 굵은 테두리
-        cell = ws.cell(2, c)
-        cell.border = Border(top=THICK, left=THICK if c == 2 else None, right=THICK if c == C_OK else None)
+    # 바깥 굵은 테두리: 병합 칸은 안의 칸마다 테두리를 줘야 끊기지 않음 (2행 ~ 마지막 행)
+    last = 6 + len(rows)
+    for y in range(2, last + 1):
+        for c in range(2, C_OK + 1):
+            cell = ws.cell(y, c)
+            b = cell.border
+            cell.border = Border(left=THICK if c == 2 else b.left, right=THICK if c == C_OK else b.right,
+                                 top=THICK if y == 2 else (THIN if y == 5 else b.top),
+                                 bottom=THICK if y == last else (THIN if y == 4 else b.bottom))
 
 
 def write_xlsx(run: Run, out: Path) -> None:
