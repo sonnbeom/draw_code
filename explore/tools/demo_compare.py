@@ -1,4 +1,4 @@
-"""시연: 여러 도면의 파이프라인 출력 vs 정답지 칸 단위 정답률 (Claude 작성, 2026-12-07).
+"""시연: 여러 도면의 파이프라인 출력 vs 정답지 칸 단위 정답률 (2026-12-07).
 
 실행 (C:\\draw_code 에서):
   uv run python -m explore.tools.demo_compare                    # 테스트 도면 6개 전부

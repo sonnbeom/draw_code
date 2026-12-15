@@ -65,7 +65,10 @@ def join_lines(texts: list[str]) -> str:
         if not t:
             continue
         glued = result.endswith("-") and not result.endswith(" -")
-        result += t if not result or glued else " " + t
+        # 기호 옆 줄바꿈은 공백 없이: 샘플 정답에 ' +', '+ ', ' )', '( ', ' ,', ' /', '/ ' 0건.
+        # 88500 품명이 '+' 앞뒤·')' 앞에서 줄이 넘어가 공백이 생겼음 (docs 내부_보고 7-1)
+        no_space = result[-1:] in "+(/" or t[:1] in "+),/"
+        result += t if not result or glued or no_space else " " + t
     return result
 
 

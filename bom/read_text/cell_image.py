@@ -1,4 +1,4 @@
-"""5단계 OCR 입력: 칸(또는 칸 안 한 줄)의 획만 다시 그린다 (docs/설계/19_OCR_전략.md, Claude 작성).
+"""5단계 OCR 입력: 칸(또는 칸 안 한 줄)의 획만 다시 그린다 (docs/설계/19_OCR_전략.md).
 
   - 칸 모드(먼저 시도): 칸 전체를 한 그림으로 → OCR 검출이 줄을 찾음
   - 줄 모드(칸 모드가 부족하면): 칸 안 한 줄씩 (줄 번호 = 4-1 CellMark.line)
@@ -44,14 +44,14 @@ class CellImage:
     image: np.ndarray
 
 
-def _draw(strokes: list[Line], height: float):
+def _draw(strokes: list[Line], height: float, text_px: int = TEXT_PX, thickness: int = THICKNESS):
     """획 목록 → (그림, 좌표 변환 함수). 왼쪽 끝이 PAD_X, 세로 가운데가 그림 가운데에 오게"""
-    scale = TEXT_PX / height
+    scale = text_px / height
     xs = [x for s in strokes for x in (s.x1, s.x2)]
     ys = [y for s in strokes for y in (s.y1, s.y2)]
     x0, y_mid = min(xs), (min(ys) + max(ys)) / 2
     width = math.ceil((max(xs) - x0) * scale) + 2 * PAD_X
-    img_h = max(TEXT_PX, math.ceil((max(ys) - min(ys)) * scale)) + 2 * PAD_Y   # 여러 줄·큰 획도 안 잘리게
+    img_h = max(text_px, math.ceil((max(ys) - min(ys)) * scale)) + 2 * PAD_Y   # 여러 줄·큰 획도 안 잘리게
 
     def px(x: float, y: float) -> tuple[int, int]:
         # PDF 좌표는 y가 아래로 커짐 = 그림 좌표와 같은 방향 → 뒤집을 필요 없음
@@ -59,12 +59,13 @@ def _draw(strokes: list[Line], height: float):
 
     img = np.full((img_h, width, 3), 255, dtype=np.uint8)
     for s in strokes:
-        cv2.line(img, px(s.x1, s.y1), px(s.x2, s.y2), (0, 0, 0), THICKNESS, cv2.LINE_AA)
+        cv2.line(img, px(s.x1, s.y1), px(s.x2, s.y2), (0, 0, 0), thickness, cv2.LINE_AA)
     return img, px
 
 
-def render_strokes(strokes: list[Line], height: float) -> np.ndarray:
-    return _draw(strokes, height)[0]
+def render_strokes(strokes: list[Line], height: float, text_px: int = TEXT_PX, thickness: int = THICKNESS) -> np.ndarray:
+    """text_px·thickness를 바꾸면 같은 획을 다른 크기·굵기로 그림 (신뢰도 점수의 OCR 세 설정 비교용)"""
+    return _draw(strokes, height, text_px, thickness)[0]
 
 
 def _cells(grid: BomGrid, lines: list[Line], height: float, remove: list[Line]):

@@ -1,4 +1,4 @@
-"""5단계 줄 모드: 떨어진 '-'는 선분으로 찾아 넣고, 나머지 조각만 OCR로 읽는다 (docs/설계/19_OCR_전략.md, Claude 작성).
+"""5단계 줄 모드: 떨어진 '-'는 선분으로 찾아 넣고, 나머지 조각만 OCR로 읽는다 (docs/설계/19_OCR_전략.md).
 
 왜: OCR이 양옆이 띄어진 '-'를 놓친다 (NUT(M8) - TYPE A → 'NUT(M8)  TYPE A').
     선분에는 '-'가 그대로 있다 (샘플 0601~0820 품명 2761칸, 떨어진 '-' 개수 = 정답 ' - ' 개수 전부 일치)
@@ -8,9 +8,10 @@
 붙은 '-'(ASSY-RH, 간격 0.2)는 자르지 않음: OCR이 잘 읽음
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from bom.read_text.cell_image import render_strokes
+from bom.read_text.cell_image import TEXT_PX, THICKNESS, render_strokes
 from bom.pdf_lines.extract_lines import Line
 from bom.pdf_lines.geometry import is_horizontal, length
 from bom.dictionary.glyphs import DASH_LEN, split_by_gap
@@ -83,6 +84,9 @@ class LineRead:
     ocr_zero_o: int      # OCR 글자 속 0/O 개수 (조각 합계)
     shape_zero_o: int    # 선분에서 찾은 팔각형 개수 (조각 합계)
     needs_review: bool   # 조각 중 하나라도 두 개수가 달랐음 → 0/O를 못 고침
+    retried: bool = False   # '-' 개수가 달라 붙은 '-'에서 잘라 다시 읽었음 (③)
+    dash_unresolved: bool = False   # 다시 읽어도 '-' 개수가 선분과 다름 (③ 뒤)
+    dash_ocr_more: bool = False     # 처음 읽기에서 OCR '-'가 선분보다 많음 = 선분 세기가 붙은 '-'를 못 찾음 (88500)
 
 
 def count_dashes(strokes: list[Line], height: float) -> int:
@@ -91,14 +95,14 @@ def count_dashes(strokes: list[Line], height: float) -> int:
     return sum(_is_dash(g, height, line_y) for g in split_by_gap(strokes))
 
 
-def _read_parts(parts: list[list[Line] | str], height: float, ocr: Ocr) -> LineRead:
+def _read_parts(parts: list[list[Line] | str], height: float, ocr: Ocr, style: tuple[int, int]) -> LineRead:
     """[조각, '-', 조각, …] → 조각은 OCR 후 0/O를 선분으로 고치고, '-'는 그대로 붙임"""
     text, ocr_count, shape_count, needs_review = "", 0, 0, False
     for part in parts:
         if isinstance(part, str):          # 우리가 넣는 '-' (띄어쓰기 포함)
             text += part
             continue
-        raw = ocr.read_line(render_strokes(part, height))[0].strip()
+        raw = ocr.read_line(render_strokes(part, height, *style))[0].strip()
         fixed, n_ocr, n_shape = fix_zero_o(raw, part, height)
         text += fixed
         ocr_count += n_ocr
@@ -107,14 +111,31 @@ def _read_parts(parts: list[list[Line] | str], height: float, ocr: Ocr) -> LineR
     return LineRead(text, ocr_count, shape_count, needs_review)
 
 
-def read_line_text(strokes: list[Line], height: float, ocr: Ocr) -> LineRead:
+def read_line_text(strokes: list[Line], height: float, ocr: Ocr, style: tuple[int, int] = (TEXT_PX, THICKNESS)) -> LineRead:
     """한 줄의 선분 → 글자. 조각은 OCR 후 0/O를 선분으로 고치고, 떨어진 '-'는 선분에서.
     '-'는 선분이 최종 판정: OCR이 붙은 '-'를 놓치면 '-'에서 잘라 다시 읽음 (검수 표시 없음)"""
     # ① 지금대로 읽기: 떨어진 '-'만 선분에서 넣고, 나머지는 OCR
-    result = _read_parts(split_at_loose_dashes(strokes, height), height, ocr)
+    result = _read_parts(split_at_loose_dashes(strokes, height), height, ocr, style)
 
     # ② '-' 개수 비교: 선분 개수가 정답 (샘플 100%)
-    if result.text.count("-") != count_dashes(strokes, height):
+    n_dash = count_dashes(strokes, height)
+    if result.text.count("-") != n_dash:
+        ocr_more = result.text.count("-") > n_dash
         # ③ OCR이 붙은 '-'를 놓침 → 붙은 '-'에서도 잘라 다시 읽음 (샘플 0601~0820: 21496줄 중 2줄)
-        result = _read_parts(split_at_loose_dashes(strokes, height, all_dashes=True), height, ocr)
+        result = _read_parts(split_at_loose_dashes(strokes, height, all_dashes=True), height, ocr, style)
+        result.retried = True
+        # 다시 읽어도 '-' 개수가 선분과 다르면 OCR이 '-'를 끝내 못 읽은 것 (신뢰도 점수를 더 낮춤)
+        result.dash_unresolved = result.text.count("-") != n_dash
+        result.dash_ocr_more = ocr_more
     return result
+
+
+# 신뢰도 점수용 OCR 세 설정 (글자 높이 px, 선 굵기 px). 첫 번째가 지금 출력에 쓰는 설정
+# 샘플 0601~0820 품명 2761칸에서 셋 다 100% (docs/OCR/41). 같은 모델이라 실수가 겹칠 수 있음
+STYLES = [(TEXT_PX, THICKNESS), (32, 4), (48, 3)]
+_POOL = ThreadPoolExecutor(len(STYLES))   # onnxruntime은 실행 중 GIL을 놓아서 스레드로 동시에 돌아감
+
+
+def read_line_votes(strokes: list[Line], height: float, ocr: Ocr) -> list[LineRead]:
+    """같은 줄을 STYLES 세 설정으로 동시에 읽음. [0]이 지금 출력과 같은 결과"""
+    return list(_POOL.map(lambda style: read_line_text(strokes, height, ocr, style), STYLES))

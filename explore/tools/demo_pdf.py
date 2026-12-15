@@ -4,6 +4,7 @@
 실행 (C:\\draw_code 에서):
   uv run python -m explore.tools.demo_pdf 22000           # 도면 번호 (파일 이름 앞 5자리)
   uv run python -m explore.tools.demo_pdf 22000 --table   # 표 칸 그대로 (확인용)
+  uv run python -m explore.tools.demo_pdf 22000 --truth   # 정답지와 비교 (✓/✗, 정답 열). 기본은 비교 없음
   uv run python -m explore.tools.demo_pdf case_0702       # 샘플 (C:\\sample_data)
   uv run python -m explore.tools.demo_pdf "<pdf 경로>"     # 다른 PDF
 
@@ -16,6 +17,7 @@
 import sys
 import time
 
+from bom.confidence.score import score_of
 from bom.dictionary.glyphs import load_glyph_dict
 from bom.read_text.ocr import Ocr
 from bom.strikes.revisions import rev_text
@@ -72,6 +74,7 @@ def diff_text(got: dict, want: dict) -> str:
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")   # Windows 터미널(cp949)에서 ✓ 등 글자 오류 방지
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args:
         print("사용법: uv run python -m explore.tools.demo_pdf 22000   (도면 번호, case_0702, 또는 PDF 경로)")
@@ -87,7 +90,7 @@ def main() -> None:
         print_table_cells(run)
         return
 
-    truth = load_truth(pdf)
+    truth = load_truth(pdf) if "--truth" in sys.argv else None   # 기본은 정답 비교 없음 (실제 도면은 정답을 모름)
     got_bom = to_bom(run)
     want, parent_rev, truth_name = truth if truth else (None, None, "")
     print(f"── {label(pdf)}: 상위 {len(run.links)}개, 표 {run.n_rows - 1}행 "
@@ -104,6 +107,7 @@ def main() -> None:
             head = f"▼ {', '.join(dead)} [삭제된 상위]"    # 취소선만 있고 새 품번이 없음
         else:
             head = "▼ (품번 못 읽음)"
+        head += f" [점수 {score_of(run.parent_signals[j])[0]}]" if part_no else ""
         head += f"  {name}" if name else ""
         head += f"  △{rev}" if rev else ""
         head += f"  (교체 전: {', '.join(dead)})" if part_no and dead else ""
@@ -115,12 +119,13 @@ def main() -> None:
         print()
         print(head)
 
-        rows = [["품번", "품명", "△", "수량"] + (["정답"] if want else [])]
+        rows = [["품번", "점수", "품명", "점수", "△", "수량", "점수"] + (["정답"] if want else [])]
+        sc = lambda r, col: str(score_of(run.signals.get((r, col), {}))[0])   # 칸 신뢰도 점수 (bom/confidence/score.py)
         notes = {}                                   # 출력 줄 번호 → 정답 설명
         shown = set()
         for r, c_no, c_name, c_rev, qty in children_of(run, j):
             shown.add(r)
-            line = [c_no, c_name, c_rev or "-", qty]
+            line = [c_no, sc(r, PART_NO_COL), c_name, sc(r, NAME_COL), c_rev or "-", qty, sc(r, link.col)]
             if want:
                 w = want.rows[r - 1] if r - 1 < len(want.rows) else None
                 if w is None or not is_child(w, j):
@@ -140,7 +145,7 @@ def main() -> None:
             for i, w in enumerate(want.rows):
                 if is_child(w, j) and i + 1 not in shown:
                     notes[len(rows)] = f"빠짐: 정답지 표 {i + 1}행"
-                    rows.append([w["part_no"], w["name"], w["rev"] or "-", w["qty"][j], NG_MARK])
+                    rows.append([w["part_no"], "", w["name"], "", w["rev"] or "-", w["qty"][j], "", NG_MARK])
 
         widths = [max(width(row[i]) for row in rows) for i in range(len(rows[0]))]
         for k, row in enumerate(rows):

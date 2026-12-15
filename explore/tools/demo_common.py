@@ -1,4 +1,4 @@
-"""시연 공통 (Claude 작성): 파이프라인 실행 → 비교용 BOM, 정답지 읽기, 칸 단위 비교.
+"""시연 공통: 파이프라인 실행 → 비교용 BOM, 정답지 읽기, 칸 단위 비교.
 
 demo_pdf (도면 하나 출력 + 정답 표시)와 demo_compare (여러 도면 정답률 표)가 같이 쓴다.
 
@@ -31,7 +31,7 @@ from bom.find_table.table_candidates import find_table_candidates
 from bom.links.connect import link_parents
 from bom.pdf_lines.extract_lines import extract_lines
 from bom.read_text.cell_image import line_images
-from bom.read_text.dash_split import read_line_text
+from bom.read_text.dash_split import read_line_text, read_line_votes
 from bom.strikes.revisions import find_revisions, rev_text
 from bom.strikes.rules import STRUCK, _is_long_strike, mark_cells
 from explore.checks.check_revisions import EXPECTED as TEST_REV
@@ -96,6 +96,11 @@ class Run:
     revs: dict              # (상위 세로변 또는 None, 행) → 리비전 표시들
     cells: dict             # (행, 열) → (전체 글자, 취소 안 된 줄 글자, 상태들)
     parents: list           # 상위마다 (지금 품번, 품명, 취소된 옛 품번들)
+    zero_o_review: set = field(default_factory=set)    # 0/O 판정을 못 한 칸 (행, 열) (LineRead.needs_review, 신뢰도 점수용)
+    marks: list = field(default_factory=list)          # mark_cells 결과 (I/NO·수량 사전 읽기, 신뢰도 점수용)
+    signals: dict = field(default_factory=dict)        # (행, 열) → 칸 신호 (cell_signals, 신뢰도 점수용)
+    parent_signals: list = field(default_factory=list) # 상위마다 품번 칸 신호
+    parent_inos: list = field(default_factory=list)    # 상위마다 I/NO (박스가 1열이면 "")
 
     @property
     def n_rows(self) -> int:
@@ -103,7 +108,7 @@ class Run:
 
 
 def read_bom_cells(grid, lines, height, marks, ocr):
-    """표 칸마다 (전체 글자, 취소 안 된 줄 글자, 상태들). 취소된 줄은 '남은 글자'에서 뺌"""
+    """표 칸마다 (전체 글자, 취소 안 된 줄 글자, 상태들) + 0/O 판정 못 한 칸. 취소된 줄은 '남은 글자'에서 뺌"""
     by_cell = defaultdict(list)
     for m in marks:
         by_cell[(m.row, m.col)].append(m)
@@ -112,9 +117,14 @@ def read_bom_cells(grid, lines, height, marks, ocr):
     for im in line_images(grid, lines, height, strikes):
         images[(im.row, im.col)].append(im)
 
-    cells = {}
+    cells, zero_o_review, signals = {}, set(), {}
     for (row, col), ims in images.items():
-        texts = [read_line_text(im.strokes, height, ocr).text.strip() for im in ims]
+        votes = [read_line_votes(im.strokes, height, ocr) for im in ims]   # 줄마다 세 설정
+        reads = [v[0] for v in votes]                                      # 출력은 첫 설정 (지금과 같음)
+        texts = [r.text.strip() for r in reads]
+        signals[(row, col)] = cell_signals(votes, len(ims) if col == NAME_COL else 1)   # 여러 줄 상한은 품명만 (줄 이음 띄어쓰기)
+        if any(r.needs_review for r in reads):
+            zero_o_review.add((row, col))
         ms = sorted(by_cell.get((row, col), []), key=lambda m: m.line)
         statuses = {m.status for m in ms}
         if any(m.status == STRUCK for m in ms) and len(ms) == len(texts):
@@ -124,11 +134,25 @@ def read_bom_cells(grid, lines, height, marks, ocr):
         else:
             alive = texts
         cells[(row, col)] = (join_lines(texts), join_lines(alive), statuses)
-    return cells
+    return cells, zero_o_review, signals
 
 
-def read_parent(area, row, lines, ocr) -> tuple[str, str, list[str]]:
-    """상위 행 하나 → (지금 품번, 품명, 취소된 옛 품번들)"""
+def cell_signals(votes: list[list], n_lines: int) -> dict:
+    """칸 하나의 신호 (정답 없이 앎). votes = 줄마다 세 설정 LineRead
+    agree: 세 설정이 낸 칸 글자 중 서로 다른 것의 수 (1 = 모두 같음)
+    texts: 설정별 칸 글자 ([0]이 출력). 합의 점수용"""
+    by_style = [join_lines([v[i].text.strip() for v in votes]) for i in range(len(votes[0]))] if votes else [""]
+    return {"agree": len(set(by_style)),
+            "texts": by_style,
+            "retried": any(v[0].retried for v in votes),
+            "dash_unresolved": any(v[0].dash_unresolved for v in votes),
+            "dash_ocr_more": any(v[0].dash_ocr_more for v in votes),
+            "zero_o": any(v[0].needs_review for v in votes),
+            "multi_line": n_lines > 1}
+
+
+def read_parent(area, row, lines, ocr) -> tuple[str, str, list[str], dict, str]:
+    """상위 행 하나 → (지금 품번, 품명, 취소된 옛 품번들, 품번 칸 신호, I/NO)"""
     by_cell = strokes_by_parent_cell(area, lines)
     height = text_height(by_cell)
     n_cols = len(area.col_xs) - 1
@@ -136,16 +160,19 @@ def read_parent(area, row, lines, ocr) -> tuple[str, str, list[str]]:
     name_col = 2 if n_cols >= 3 else None
 
     def read(col):
-        alive, dead = [], []
+        alive, dead, votes = [], [], []
         for t in split_text_lines(by_cell.get((row, col), []), height):
             strike = [s for s in t if _is_long_strike(s, t)]
-            text = read_line_text([s for s in t if s not in strike], height, ocr).text.strip().upper()
-            (dead if strike else alive).append(text)
-        return alive, dead
+            v = read_line_votes([s for s in t if s not in strike], height, ocr)
+            (dead if strike else alive).append(v[0].text.strip().upper())
+            votes.append(v)
+        return alive, dead, votes
 
-    alive, dead = read(part_col)
+    alive, dead, votes = read(part_col)
     name = " ".join(read(name_col)[0]) if name_col is not None else ""
-    return " ".join(alive), name, dead     # 0/O는 read_line_text가 선분으로 판정
+    ino = " ".join(read(0)[0]) if part_col == 1 else ""
+    # 0/O는 read_line_text가 선분으로 판정
+    return " ".join(alive), name, dead, cell_signals(votes, 1), ino   # 상위 품번 두 줄 = 옛 품번 + 새 품번 (이어 읽는 게 아님)
 
 
 def run_pipeline(pdf: Path, glyphs, ocr) -> Run | None:
@@ -162,9 +189,11 @@ def run_pipeline(pdf: Path, glyphs, ocr) -> Run | None:
     revs = defaultdict(list)
     for m in find_revisions(grid, list(areas.values()), lines, glyphs, height):
         revs[(m.box_side, m.row)].append(m)
-    cells = read_bom_cells(grid, lines, height, marks, ocr)
-    parents = [read_parent(areas[ln.connector.box_side], ln.box_row, lines, ocr) for ln in links]
-    return Run(lines, grid, links, areas, revs, cells, parents)
+    cells, zero_o_review, signals = read_bom_cells(grid, lines, height, marks, ocr)
+    read = [read_parent(areas[ln.connector.box_side], ln.box_row, lines, ocr) for ln in links]
+    parents = [r[:3] for r in read]
+    return Run(lines, grid, links, areas, revs, cells, parents, zero_o_review, marks, signals, [r[3] for r in read],
+               [r[4] for r in read])
 
 
 # ── 비교용 BOM ─────────────────────────────────────────────────────────
