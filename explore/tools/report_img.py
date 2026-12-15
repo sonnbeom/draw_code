@@ -16,7 +16,7 @@
   검수 필요 (빨강)  : review_img.find_errors (규칙 위반)
   신뢰도 확인 (노랑): review_img.find_low_scores (신뢰도 90점 이하, bom/confidence/score.py)
   교체 (파랑)       : 상위 품번에 취소선 + 새 품번 (run.parents) / 하위 품번 칸에 취소선 + 취소 안 된 새 품번
-  삭제 (회색)       : 상위 품번에 취소선만 (run.parents, 하위 수량 열에 세로 취소선) / 하위 행 품번 칸이 전부 취소 (review_img._is_struck)
+  삭제 (회색)       : 상위 품번에 취소선만 (run.parents, 하위 수량 열에 세로 취소선) / 하위 행 품번 칸이 전부 취소 (review_img._is_struck, 삭제된 상위에만 쓰인 행은 뺌)
   리비전            : run.revs (행에 붙은 삼각형 숫자)
   신뢰도            : bom.confidence.score.score_of (칸 신호). 감점 이유는 내부용이라 표시하지 않는다
 로고: C:\\draw_code_test_data\\report_assets\\logo.png (git 밖)
@@ -37,7 +37,8 @@ from bom.strikes.rules import STRUCK
 from explore.tools.demo_common import INO_COL, PART_NO_COL, Run, cell_value, find_pdf, label, run_pipeline
 from explore.tools.demo_compare import TEST_KEYS
 from explore.tools.review_img import (OUT_DIR, YELLOW, _bom_rect, _cell_rect, _hide_outside, _is_struck,
-                                      _parent_no, _parent_rect, find_errors, find_low_scores, parent_where)
+                                      _parent_no, _parent_rect, find_errors, find_low_scores, is_deleted_parent,
+                                      parent_where)
 
 LOGO = Path(r"C:\draw_code_test_data\report_assets\logo.png")
 FONT_R, FONT_B = r"C:\Windows\Fonts\malgun.ttf", r"C:\Windows\Fonts\malgunbd.ttf"
@@ -180,6 +181,9 @@ def collect_items(run: Run) -> list[Item]:
             continue
         if not _is_struck(run, r, PART_NO_COL):
             continue
+        used = [j for j, ln in enumerate(run.links) if run.cells.get((r, ln.col), ("",))[0].strip() not in ("", "-")]
+        if used and all(is_deleted_parent(run, j) for j in used):
+            continue                                # 삭제된 상위에만 쓰인 행: 상위 삭제에 딸린 것이라 따로 적지 않음
         deleted.append(Item("delete", f"하위 {cell_value(run, r, INO_COL) or f'{r}행'}",
                             [_cell_rect(run, r, PART_NO_COL), row], [("부품 행 삭제  ", ""), (full, "s")],
                             rev=rev_text(run.revs.get((None, r), [])),
