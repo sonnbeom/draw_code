@@ -9,11 +9,9 @@
   - 삭제된 상위는 시트를 만들지 않음 (하위 수량 열 전체 취소로 봄)
   - 왼쪽 위 로고: C:\\draw_code_test_data\\report_assets\\logo.png
 
-뒤에 전체 시트 두 개, 같은 모양 (샘플 xlsx PartList와 같은 열 구성):
-  PartList : 추출한 값.  I/NO | P/NO | P/NAME | [1] 상위 품번 (리비전) | [2] ...  / 2행 = 상위 품명
-  신뢰도   : PartList와 같은 위치에 그 칸의 신뢰도 점수 (0~100). 90점 이하는 노랑 배경
-  - I/NO 칸은 "번호 (리비전)", 삭제된 행은 뒤에 [DEL] (샘플 정답지 표기와 같음)
-  - 상위 품명 칸은 신뢰도 신호가 없어 비워 둔다
+맨 뒤에 전체 시트 하나 (샘플 xlsx PartList와 같은 열 구성, 값 대신 점수):
+  신뢰도 : I/NO | P/NO | P/NAME | [1] 상위 품번 (리비전) | [2] ...  / 2행 = 상위 품번 점수
+  - 칸마다 신뢰도 점수 (0~100). 90점 이하는 노랑 배경
   - 감점 이유는 내부용이라 넣지 않는다
 
 실행 (C:\\draw_code 에서, openpyxl은 프로젝트에 설치하지 않고 실행할 때만 씀):
@@ -185,42 +183,34 @@ def write_xlsx(run: Run, out: Path, pdm_demo: bool = False) -> None:
     for j in range(len(run.links)):
         if not is_deleted_parent(run, j):
             check_sheet(wb, run, j, bom, bad_qty, used, pdm_demo)
-    values = wb.create_sheet("PartList")
     scores = wb.create_sheet("신뢰도")
 
-    # 1행: 머리 / 2행: 상위 품명
+    # 1행: 머리 / 2행: 상위 품번 점수
     head = ["I/NO", "P/NO", "P/NAME"]
     head_score = ["", "", ""]
-    names = ["", "", "PARENT PART NAME"]
     for j, ln in enumerate(run.links):
-        part_no, name, dead = run.parents[j]
+        part_no, _, dead = run.parents[j]
         area = run.areas[ln.connector.box_side]
         rev = rev_text(run.revs.get((area.box_side, ln.box_row), [])) or "-"
         text = parent_text(part_no, dead[0] if dead else None, bool(dead) and not part_no)
         head.append(f"[{j + 1}] {text} ({rev})")
         head_score.append(_score(run.parent_signals[j]))
-        names.append(name)
-    values.append(head)
-    values.append(names)
     scores.append(head)
-    scores.append(["", "", "", *[f"[{j + 1}] {s}" for j, s in enumerate(head_score[3:])]])   # 2행: 상위 품번 점수
+    scores.append(["", "", "", *[f"[{j + 1}] {s}" for j, s in enumerate(head_score[3:])]])
 
     # 3행~: 하위 부품
-    for r, row in enumerate(bom.rows, 1):
-        no = row["no"] + (f" ({row['rev']})" if row["rev"] else "") + (" [DEL]" if row["deleted"] else "")
-        values.append([no, row["part_no"], row["name"], *row["qty"]])
+    for r in range(1, len(bom.rows) + 1):
         sig = lambda c: run.signals.get((r, c), {})
         scores.append([_score(sig(INO_COL)), _score(sig(PART_NO_COL)), _score(sig(NAME_COL)),
                        *[_score(sig(ln.col)) for ln in run.links]])
 
-    for ws in (values, scores):
-        for cell in ws[1]:
-            cell.fill, cell.font = HEAD_FILL, Font(bold=True)
-            cell.alignment = Alignment(wrap_text=True, vertical="center")
-        ws.freeze_panes = "D3"
-        ws.column_dimensions["A"].width = 12
-        ws.column_dimensions["B"].width = 16
-        ws.column_dimensions["C"].width = 50
+    for cell in scores[1]:
+        cell.fill, cell.font = HEAD_FILL, Font(bold=True)
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    scores.freeze_panes = "D3"
+    scores.column_dimensions["A"].width = 12
+    scores.column_dimensions["B"].width = 16
+    scores.column_dimensions["C"].width = 50
     for row in scores.iter_rows(min_row=3):
         for cell in row:
             if isinstance(cell.value, int) and cell.value <= CHECK:
