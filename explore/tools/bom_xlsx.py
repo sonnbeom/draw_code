@@ -4,7 +4,8 @@
   Level 0~11 | 이미지 | 품번 | 수량(도면) | 신뢰도 | 수량(PDM) | 일치
   - Level 0 = 상위, Level 1 = 그 상위에 수량이 있는 하위 부품 ('-'인 행·삭제된 행은 뺌)
   - 수량이 규칙에 어긋나면(빈칸·형식) 수량 칸 빨강, 신뢰도 90점 이하면 신뢰도 칸 노랑
-  - 수량(PDM)·일치는 PDM 데이터가 들어오면 채움 (지금은 빈칸)
+  - 수량(PDM)·일치는 PDM 데이터가 들어오면 채움 (지금은 빈칸). 일치가 False면 빨강
+  - --pdm-demo: 시연용 임의 PDM 수량으로 채움 (demo_pdm, 시트에 "시연용 임의 값" 표시, 파일 이름에 _PDM예시)
   - 삭제된 상위는 시트를 만들지 않음 (하위 수량 열 전체 취소로 봄)
   - 왼쪽 위 로고: C:\\draw_code_test_data\\report_assets\\logo.png
 
@@ -18,6 +19,7 @@
 실행 (C:\\draw_code 에서, openpyxl은 프로젝트에 설치하지 않고 실행할 때만 씀):
   uv run --with openpyxl python -m explore.tools.bom_xlsx               # 테스트 도면 6개 전부
   uv run --with openpyxl python -m explore.tools.bom_xlsx 88500         # 도면 하나 (번호, case_0702, 또는 PDF 경로)
+  uv run --with openpyxl python -m explore.tools.bom_xlsx 88500 --pdm-demo   # 시연용 임의 PDM 수량으로 일치 열까지
 
 저장: C:\\draw_code_test_data\\xlsx\\{도면}_BOM_{실행 시각 20261215_143000}.xlsx (고객 도면이라 git 밖)
 """
@@ -65,7 +67,18 @@ def _sheet_name(name: str, used: set) -> str:
     return out
 
 
-def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set) -> None:
+def demo_pdm(j: int, i: int, qty: str) -> str:
+    """시연용 임의 PDM 수량 (실제 PDM 데이터 아님). 도면 수량과 같게 두되, 일부만 일부러 다르게 해 False를 보여 줌
+    - 도면 수량이 규칙 위반(빈칸·'-1' 등)이면 PDM은 1
+    - 상위 5개 중 하나(j % 5 == 1)는 둘째 하위의 수량을 +1"""
+    if not qty.isdigit():
+        return "1"
+    if j % 5 == 1 and i == 2:
+        return str(int(qty) + 1)
+    return qty
+
+
+def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set, pdm_demo: bool = False) -> None:
     """상위 j 하나의 정합성 시트"""
     ln = run.links[j]
     part_no = run.parents[j][0]
@@ -84,6 +97,10 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set) ->
     ws.cell(2, C_PART, f"{part_no} 정합성").font = Font(size=18)
     ws.cell(2, C_PART).alignment = center
     ws.cell(4, C_PART, part_no).alignment = center
+    if pdm_demo:
+        ws.merge_cells(start_row=4, start_column=C_QTY, end_row=4, end_column=C_OK)
+        ws.cell(4, C_QTY, "※ 수량(PDM)은 시연용 임의 값").font = Font(size=9, color="C00000")
+        ws.cell(4, C_QTY).alignment = center
     ws.row_dimensions[2].height = ws.row_dimensions[3].height = 24
     if LOGO.exists():
         logo = XlImage(str(LOGO))
@@ -121,6 +138,13 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set) ->
         ws.cell(y, C_PART, pn)
         ws.cell(y, C_QTY, int(qty) if qty.isdigit() else qty)   # 숫자는 숫자 칸으로 (엑셀 계산용)
         ws.cell(y, C_SCORE, score)
+        if pdm_demo and level == 1:
+            pdm = demo_pdm(j, i, qty)
+            same = pdm == qty
+            ws.cell(y, C_PDM, int(pdm))
+            ws.cell(y, C_OK, "True" if same else "False")
+            if not same:
+                ws.cell(y, C_OK).fill = RED_FILL
         if bad:
             ws.cell(y, C_QTY).fill = RED_FILL
         if score <= CHECK:
@@ -141,7 +165,7 @@ def check_sheet(wb: Workbook, run: Run, j: int, bom, bad_qty: set, used: set) ->
                                  bottom=THICK if y == last else (THIN if y == 4 else b.bottom))
 
 
-def write_xlsx(run: Run, out: Path) -> None:
+def write_xlsx(run: Run, out: Path, pdm_demo: bool = False) -> None:
     bom = to_bom(run)
     wb = Workbook()
     wb.remove(wb.active)
@@ -153,7 +177,7 @@ def write_xlsx(run: Run, out: Path) -> None:
             bad_qty.add(rect_of[tuple(e.rect)])
     for j in range(len(run.links)):
         if not is_deleted_parent(run, j):
-            check_sheet(wb, run, j, bom, bad_qty, used)
+            check_sheet(wb, run, j, bom, bad_qty, used, pdm_demo)
     values = wb.create_sheet("PartList")
     scores = wb.create_sheet("신뢰도")
 
@@ -202,14 +226,16 @@ def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")   # Windows 터미널(cp949)에서 글자 오류 방지
     glyphs, ocr = load_glyph_dict(), Ocr("en")
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
-    for key in sys.argv[1:] or TEST_KEYS:
+    args = [a for a in sys.argv[1:] if a != "--pdm-demo"]
+    pdm_demo = "--pdm-demo" in sys.argv          # 시연용 임의 PDM 수량으로 일치 열을 채움
+    for key in args or TEST_KEYS:
         pdf = find_pdf(key)
         run = run_pipeline(pdf, glyphs, ocr)
         if run is None:
             print(f"✗ {label(pdf)}: BOM 표를 못 찾음")
             continue
-        out = OUT_DIR / f"{label(pdf)}_BOM_{stamp}.xlsx"
-        write_xlsx(run, out)
+        out = OUT_DIR / f"{label(pdf)}_BOM{'_PDM예시' if pdm_demo else ''}_{stamp}.xlsx"
+        write_xlsx(run, out, pdm_demo)
         print(f"{label(pdf)}: 하위 {run.n_rows - 1}행 · 상위 {len(run.links)}개 → {out}")
 
 
